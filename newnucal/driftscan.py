@@ -170,39 +170,53 @@ class DriftScanOperator:
                                     eps=self.eps, nthreads=1).real
         return up, (acc * beam) @ self.A                            # (n_up, nmodes)
 
+    def _chunks(self, n):
+        """Contiguous index ranges, one per worker thread."""
+        edges = np.linspace(0, n, min(self.nthreads, max(n, 1)) + 1).astype(int)
+        return [range(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+    def _accumulate(self, fn, shape, n):
+        """sum_i fn(i) scattered into an array of `shape`: each worker thread sums
+        its own contiguous range into a private array, so per-sample results never
+        queue up in memory and the main thread does one sum per worker."""
+        def work(rng):
+            acc = np.zeros(shape)
+            for i in rng:
+                up, g = fn(i)
+                acc[up] += g
+            return acc
+        with ThreadPoolExecutor(self.nthreads) as ex:
+            return sum(ex.map(work, self._chunks(n)))
+
     def forward(self, coeffs, times=None):
         """Visibilities (ntime, nfreq, nbls) complex for coeffs (npix, nmodes)."""
         coeffs = np.asarray(coeffs, dtype=np.float64)
         ts = np.arange(self.ntime) if times is None else np.asarray(times)
         out = np.empty((ts.size, self.nfreq, self.nbls), dtype=np.complex128)
+
+        def work(rng):
+            for i in rng:
+                out[i] = self._forward_one(ts[i], coeffs)
         with ThreadPoolExecutor(self.nthreads) as ex:
-            for i, v in enumerate(ex.map(lambda t: self._forward_one(t, coeffs), ts)):
-                out[i] = v
+            list(ex.map(work, self._chunks(ts.size)))
         return out
 
     def adjoint(self, vis, times=None):
         """Re(L^H vis): (npix, nmodes) real, for vis (ntime, nfreq, nbls) complex."""
         ts = np.arange(self.ntime) if times is None else np.asarray(times)
-        out = np.zeros((self.npix, self.nmodes))
-        with ThreadPoolExecutor(self.nthreads) as ex:
-            for up, g in ex.map(lambda i: self._adjoint_one(ts[i], vis[i]), range(ts.size)):
-                out[up] += g
-        return out
+        return self._accumulate(lambda i: self._adjoint_one(ts[i], vis[i]),
+                                (self.npix, self.nmodes), ts.size)
 
     def beam_weight(self, vis_weight_tf=None):
         """Per-pixel, per-frequency sum over samples of the squared beam times a
         (ntime, nfreq) weight: the diagonal of the normal operator in pixel space
         up to the per-pixel PSF peak (nbls * weight).  (npix, nfreq)."""
-        out = np.zeros((self.npix, self.nfreq))
         w = np.ones((self.ntime, self.nfreq)) if vis_weight_tf is None else vis_weight_tf
 
         def one(t):
             up, beam, _ = self.geometry(t)
-            return up, beam ** 2 * w[t]
-        with ThreadPoolExecutor(self.nthreads) as ex:
-            for up, g in ex.map(one, range(self.ntime)):
-                out[up] += g
-        return out
+            return up, beam.astype(np.float64) ** 2 * w[t]
+        return self._accumulate(one, (self.npix, self.nfreq), self.ntime)
 
 
 def block_mean_projector(blocks, weights=None):
