@@ -278,6 +278,10 @@ class MModePreconditioner:
         Hour-angle samples per ring pixel when computing K^ (aliasing control).
     jacobi_floor : float
         Relative floor on the cap pixels' diagonal, as in DriftScanProblem.jacobi.
+    fold_aliases : bool
+        Include the time frequencies m + q n that fold onto pixel index m (default).
+        Off, only q = 0 is kept, which is wrong wherever fringes or beam edges
+        put power beyond a ring's Nyquist; kept for comparison.
     block_days : float, optional
         Mean length, in sidereal days, of the blocks whose time mean the problem's
         projector removes.  Removing a box's mean passes a fraction
@@ -286,7 +290,8 @@ class MModePreconditioner:
     """
 
     def __init__(self, op: DriftScanOperator, weights, lam, psi_oversample: int = 2,
-                 jacobi_floor: float = 1e-6, block_days: float | None = None):
+                 jacobi_floor: float = 1e-6, block_days: float | None = None,
+                 fold_aliases: bool = True):
         nside = op.sky_nside
         n = 4 * nside
         self.n = n
@@ -333,6 +338,8 @@ class MModePreconditioner:
         # frequency of the data, so each adds its own term to D_m.
         m_full = np.fft.fftfreq(n_psi, 1.0 / n_psi).astype(int)
         qs = sorted(set(((m_full - ((m_full + n // 2) % n - n // 2)) // n).tolist()))
+        if not fold_aliases:
+            qs = [0]
         D = np.zeros((n, nring * K, nring * K), dtype=np.complex128)
         for f, nu in enumerate(op.freqs):
             beam = sum(wi[i] * op.beam_power[px[i], f] for i in range(4)) * up
