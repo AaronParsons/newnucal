@@ -142,3 +142,27 @@ def test_lbfgs_with_sky_mask_returns_full_sky(setup):
     out, _ = s['cal'].fit_joint_sky_beam_lbfgs(
         p0, n_outer=1, lbfgs_maxiter=2, solve_every={'gains': 1, 'rfi': 0})
     assert out['sky_coeffs'].shape[0] == s['sky'].shape[0]
+
+
+def test_gain_refinement_reaches_least_squares(setup):
+    """Gauss-Newton refinement lowers the per-channel loss of the log-ratio gain
+    estimate when the model is imperfect, and its gradient vanishes."""
+    import jax
+    from newnucal.gains import apply_gains
+    cal = setup['cal']
+    sky_act = cal._ensure_sky_is_active(setup['sky'])
+    v = cal._jit_simulate_variable_beam(sky_act * 1.2, setup['beam'], cal.rot_matrices)
+    rng = np.random.default_rng(5)
+    pert = 0.3 * (rng.standard_normal(v.shape) + 1j * rng.standard_normal(v.shape))
+    v = v * (1 + pert)                                  # imperfect model
+    w = cal._effective_weights()
+    cal.gain_refine_iters = 0
+    g0, l0 = cal._gain_solve_and_loss_from_vis(v, cal.data, w)
+    cal.gain_refine_iters = 10
+    g1, l1 = cal._gain_solve_and_loss_from_vis(v, cal.data, w)
+    cal.gain_refine_iters = 0
+    assert float(l1) < float(l0)
+    loss = lambda g: jnp.sum(w * jnp.abs(cal.data - apply_gains(v, g['log_amp'], g['phase'], g['phi'], cal.bls)) ** 2)
+    gr0 = jax.grad(loss)(g0)['log_amp']
+    gr1 = jax.grad(loss)(g1)['log_amp']
+    assert float(jnp.abs(gr1).max()) < 1e-3 * float(jnp.abs(gr0).max())

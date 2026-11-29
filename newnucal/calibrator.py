@@ -309,6 +309,7 @@ class Calibrator:
         t_chunk_size: int = 12,
         project_out_time_mean: bool = False,
         nyquist: dict | None = None,
+        gain_refine_iters: int = 0,
     ):
         """
         Parameters
@@ -344,11 +345,20 @@ class Calibrator:
             scales with the node count. ``self.rot_matrices`` then holds the
             node times. Dirty-map solvers are not supported in this mode (use
             CG, L-BFGS or Gauss-Newton).
+        gain_refine_iters : int, optional
+            Exact Gauss-Newton refinements applied after the closed-form
+            (log-ratio) gain solve; see :meth:`_refine_gains`. 0 keeps the
+            log-ratio estimate. The refinement makes each gain solve the exact
+            least-squares optimum (it matters when model phase errors approach
+            π, where the log ratio wraps), but it does not remove the floor
+            that alternating gains with sky/beam updates leaves; for that use
+            ``fit_joint_sky_beam_gn(gains='joint')``.
         """
         if method not in ('3d', '2d'):
             raise ValueError(f"method must be '3d' or '2d', got {method!r}")
         self.method = method
         self.t_chunk_size = t_chunk_size
+        self.gain_refine_iters = int(gain_refine_iters)
 
         self.freqs = jnp.array(freqs, dtype=DTYPE_R_JAX)
         self.rot_matrices = jnp.array(rot_matrices, dtype=DTYPE_R_JAX)
@@ -1511,6 +1521,8 @@ class Calibrator:
         XTX = XTX + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
 
         theta = jnp.linalg.solve(XTX, Xy[..., None])[..., 0]
+        log_amp, theta = self._refine_gains(
+            vis_model, data_for_fit, weights, log_amp, theta, X)
 
         gain_params = {
             'log_amp': log_amp.astype(DTYPE_R_JAX),
@@ -1624,6 +1636,8 @@ class Calibrator:
         XTX = XTX + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
 
         theta = jnp.linalg.solve(XTX, Xy[..., None])[..., 0]
+        log_amp, theta = self._refine_gains(
+            vis_model, data_for_fit, weights, log_amp, theta, X)
 
         gain_params = {
             'log_amp': log_amp.astype(DTYPE_R_JAX),
@@ -1641,6 +1655,56 @@ class Calibrator:
         )
         loss = jnp.sum(weights * jnp.abs(data_for_fit - vis_cal) ** 2)
         return gain_params, loss
+
+    def _refine_gains(self, vis_model, data, weights, log_amp, theta, X):
+        """Exact Gauss-Newton refinement of the per-(t, f) gain parameters.
+
+        The log-ratio estimate (weighted mean of log(data/model) over
+        baselines) is not the least-squares optimum when the model is
+        imperfect: it weights log-errors, not visibility errors, and wraps
+        phases beyond π. With m = g V and r = d - m, the Gauss-Newton normal
+        equations decouple amplitude from phase,
+
+            δ log_amp = Σ w Re(m* r) / Σ w |m|²
+            δ θ = (Xᵀ D X)⁻¹ Xᵀ (w Im(m* r)),   D = w |m|²,  θ = (phase, φ_E, φ_N)
+
+        Each (t, f) keeps a step only if it lowers that channel's loss, and
+        halves its step length after a rejection.
+        Runs ``self.gain_refine_iters`` times (0 = log-ratio estimate only).
+        """
+        n_iter = int(getattr(self, 'gain_refine_iters', 0))
+        if n_iter <= 0:
+            return log_amp, theta
+
+        def model_of(la, th):
+            phs = jnp.einsum('tfk,bk->tfb', th, X)
+            return vis_model * jnp.exp(la[..., None] + 1j * phs)
+
+        def local_loss(m):
+            return jnp.sum(weights * jnp.abs(data - m) ** 2, axis=2)
+
+        m = model_of(log_amp, theta)
+        cur = local_loss(m)
+        alpha = jnp.ones_like(log_amp)          # per-(t, f) step length
+        for _ in range(n_iter):
+            r = data - m
+            p = weights * jnp.abs(m) ** 2
+            mr = jnp.conj(m) * r * weights
+            d_la = jnp.sum(mr.real, axis=2) / (jnp.sum(p, axis=2) + 1e-30)
+            XtDX = jnp.einsum('bk,tfb,bl->tfkl', X, p, X) + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
+            d_th = jnp.linalg.solve(XtDX, jnp.einsum('bk,tfb->tfk', X, mr.imag)[..., None])[..., 0]
+            la_new = log_amp + alpha * d_la
+            th_new = theta + alpha[..., None] * d_th
+            m_new = model_of(la_new, th_new)
+            new = local_loss(m_new)
+            ok = new < cur
+            # Halve the step where it was rejected; restore it where accepted.
+            alpha = jnp.where(ok, jnp.minimum(2.0 * alpha, 1.0), 0.5 * alpha)
+            log_amp = jnp.where(ok, la_new, log_amp)
+            theta = jnp.where(ok[..., None], th_new, theta)
+            m = jnp.where(ok[..., None], m_new, m)
+            cur = jnp.where(ok, new, cur)
+        return log_amp, theta
 
     def _recompile_jit(self):
         """Recompile cached-beam JIT functions after precomputed arrays change."""
@@ -3975,10 +4039,12 @@ class Calibrator:
 
         ``'joint'`` (default)
             x = (sky, beam, log_amp, phase, phi): gains are linearised with
-            the rest. Recommended: the closed-form solve below averages
-            log(data/model) over baselines, which is not the least-squares
-            optimum when the model is imperfect, and alternating with it
-            leaves a loss floor.
+            the rest. Recommended: the per-(t, f) gain degeneracies trade
+            against sky and beam directions (amplitude against per-channel
+            scale, phase gradient against apparent position), so alternating
+            gain and sky/beam blocks stalls at a loss floor (~3e-3 of the data
+            power in closed-loop tests) even with exact least-squares gain
+            solves (``gain_refine_iters``).
         ``'closed_form'``
             Gains held inside a step and re-solved with
             :meth:`fit_gains_linear_variable_beam` after each accepted step.
