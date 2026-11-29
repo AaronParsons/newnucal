@@ -16,6 +16,7 @@ from .array import HERAArray
 from .beam import BeamModel
 from .basis import basis_project
 from .simulate import ForwardModel
+from . import nyquist as _nyq
 from .gains import apply_gains, init_gain_params
 from .rfi import (
     prepare_initial_channel_weights,
@@ -25,6 +26,20 @@ from .utils import DTYPE_R_JAX, DTYPE_R_NPY, DTYPE_C_JAX, C
 
 
 DEFAULT_JOINT_SOLVE_EVERY = {'gains': 4, 'rfi': 2}
+
+
+def _subset_freqs(model, f_nodes):
+    """Shallow copy of a Sky/BeamModel whose basis keeps only node channels.
+
+    Coefficients are unchanged (same modes), so parameters carry over.
+    """
+    import copy
+    out = copy.copy(model)
+    out.basis = copy.copy(model.basis)
+    out.basis.A = np.asarray(model.basis.A)[f_nodes]
+    if getattr(model, 'freqs', None) is not None:
+        out.freqs = np.asarray(model.freqs)[f_nodes]
+    return out
 
 
 class _StopFitFlag:
@@ -293,6 +308,7 @@ class Calibrator:
         method: str = '2d',
         t_chunk_size: int = 12,
         project_out_time_mean: bool = False,
+        nyquist: dict | None = None,
     ):
         """
         Parameters
@@ -318,6 +334,16 @@ class Calibrator:
             idempotent and self-adjoint, so L-BFGS gradients remain exact;
             dirty-map adjoint steps remain exact when weights are constant in
             time and a good approximation otherwise.  Requires ``ntime > 1``.
+        nyquist : dict, optional
+            Evaluate the forward model only on band-limited (time, frequency)
+            nodes and expand to the native samples with fixed DPSS maps, as
+            built by :func:`newnucal.nyquist.build_resampler` (keys
+            ``t_nodes``, ``f_nodes``, ``Mt``, ``Mf``). Data, weights, gains and
+            the time-mean projector stay at native resolution, so per-channel
+            gains and soft RFI weights keep their meaning while the NUFFT cost
+            scales with the node count. ``self.rot_matrices`` then holds the
+            node times. Dirty-map solvers are not supported in this mode (use
+            CG, L-BFGS or Gauss-Newton).
         """
         if method not in ('3d', '2d'):
             raise ValueError(f"method must be '3d' or '2d', got {method!r}")
@@ -348,11 +374,32 @@ class Calibrator:
         sky_nside  = sky_model.nside
         self.beam_model = beam_model
 
+        # Optional band-limited node grid for the forward model.
+        self.nyquist = nyquist
+        self.rot_matrices_native = self.rot_matrices
+        fwd_sky, fwd_beam, fwd_freqs = sky_model, beam_model, freqs
+        if nyquist is not None:
+            t_nodes = np.asarray(nyquist['t_nodes'], dtype=int)
+            f_nodes = np.asarray(nyquist['f_nodes'], dtype=int)
+            Mt = np.asarray(nyquist['Mt'], dtype=DTYPE_R_NPY)
+            Mf = np.asarray(nyquist['Mf'], dtype=DTYPE_R_NPY)
+            ntime_n, nfreq_n = self.data.shape[:2]
+            if Mt.shape != (ntime_n, t_nodes.size) or Mf.shape != (nfreq_n, f_nodes.size):
+                raise ValueError(
+                    f"nyquist maps Mt {Mt.shape}, Mf {Mf.shape} do not match data "
+                    f"({ntime_n}, {nfreq_n}) and nodes ({t_nodes.size}, {f_nodes.size})")
+            self._nyq_Mt = jnp.array(Mt, dtype=DTYPE_R_JAX)
+            self._nyq_Mf = jnp.array(Mf, dtype=DTYPE_R_JAX)
+            self.rot_matrices = self.rot_matrices[t_nodes]
+            fwd_freqs = np.asarray(freqs)[f_nodes]
+            fwd_sky = _subset_freqs(sky_model, f_nodes)
+            fwd_beam = _subset_freqs(beam_model, f_nodes)
+
         self.fwd = ForwardModel(
             array,
-            sky_model,
-            beam_model,
-            freqs,
+            fwd_sky,
+            fwd_beam,
+            fwd_freqs,
             eps=eps,
             eta_max=eta_max,
             eta_padding=eta_padding,
@@ -424,6 +471,13 @@ class Calibrator:
             self._beam_update_fn    = self.fwd.accumulate_beam_update_3d
             self._combined_update_fn = self.fwd.accumulate_sky_and_beam_update_3d
 
+        if getattr(self, 'nyquist', None) is not None:
+            # Forward model on the nodes, expanded to native (t, f) samples.
+            Mt, Mf = self._nyq_Mt, self._nyq_Mf
+            base_sim, base_var = sim_fn, var_beam_sim_fn
+            sim_fn = lambda sc, rm: _nyq.apply_tf(Mt, Mf, base_sim(sc, rm))
+            var_beam_sim_fn = lambda sc, bc, rm: _nyq.apply_tf(Mt, Mf, base_var(sc, bc, rm))
+
         if self.project_out_time_mean:
             # P(x) = x − mean_t(x) applied to every simulated visibility, so
             # all consumers (loss, residuals, gain solve, static-sky cache,
@@ -447,6 +501,13 @@ class Calibrator:
         self._fit_gains_linear_cache = None
         self._fit_gains_linear_variable_beam_cache = None
         self._variable_beam_eval_cache = None
+
+    def _require_native_grid(self, what):
+        if getattr(self, 'nyquist', None) is not None:
+            raise NotImplementedError(
+                f"{what} uses per-sample dirty-map adjoints and does not support the "
+                "nyquist node grid; use fit_sky_cg, fit_joint_sky_beam_lbfgs or "
+                "fit_joint_sky_beam_gn")
 
     def _get_active_size(self):
         """Return number of active pixels after masking."""
@@ -1669,6 +1730,7 @@ class Calibrator:
         residual linearisation. For tight control, use mode='sky' and
         mode='beam' separately with re-solved gains between.
         """
+        self._require_native_grid('compute_adjoint_updates')
         if update_mode == 'sky':
             step_size = kwargs.get('step_size', 1.0)
             beam_reg = kwargs.get('beam_reg', 1e-3)
@@ -1719,6 +1781,7 @@ class Calibrator:
 
         Parameters are always returned in full-sky format.
         """
+        self._require_native_grid('fit_beam_dirty')
         params_input = params
         params = self._params_to_active_space(params)
 
@@ -1818,7 +1881,7 @@ class Calibrator:
         beam_weights = np.zeros(npix_beam_full, dtype=DTYPE_R_NPY)
 
         # For each time, accumulate contributions from sky pixels that illuminate each beam pixel
-        for tind in range(self.ntime):
+        for tind in range(int(self.fwd._beam_spec_horizon_all.shape[0])):
             beam_spec_h = np.asarray(self.fwd._beam_spec_horizon_all[tind], dtype=DTYPE_R_NPY)
             weight_per_sky = (beam_spec_h ** 2).sum(axis=-1)  # (npix_sky, )
 
@@ -1860,6 +1923,7 @@ class Calibrator:
         best_loss : float
             Best loss achieved (computed on adjusted data if subtract_static_sky=True).
         """
+        self._require_native_grid('fit_sky_dirty')
         if subtract_static_sky:
             if not self._static_sky_cached:
                 raise RuntimeError("Static sky not cached. Call cache_static_sky_coeffs() first.")
@@ -2041,8 +2105,8 @@ class Calibrator:
             # the Rayleigh scale), otherwise a strong prior leaves the
             # preconditioner badly mismatched and CG stalls.
             w_pf = np.zeros(
-                (self._get_active_size(), self.nfreq), dtype=DTYPE_R_NPY)
-            for tind in range(self.ntime):
+                (self._get_active_size(), self.fwd.nfreq), dtype=DTYPE_R_NPY)
+            for tind in range(int(self.fwd._beam_spec_horizon_all.shape[0])):
                 bsh = np.asarray(
                     self.fwd._beam_spec_horizon_all[tind], dtype=DTYPE_R_NPY)
                 w_pf += bsh ** 2
@@ -2050,7 +2114,7 @@ class Calibrator:
             c_units = max(scale, 1e-300) / max(float(w_pf.mean()), 1e-300)
             w_pf_inv = jnp.array(
                 1.0 / (c_units * w_pf + float(lam)), dtype=DTYPE_R_JAX)
-            A_sky_j = jnp.array(self.A_sky, dtype=DTYPE_R_JAX)
+            A_sky_j = jnp.array(self.fwd.A_sky, dtype=DTYPE_R_JAX)   # node frequencies
             M = jax.jit(lambda p: ((p @ A_sky_j.T) * w_pf_inv) @ A_sky_j)
 
         def _objective(s, data_loss):
@@ -2103,6 +2167,7 @@ class Calibrator:
         Input params can be in full-sky or active (masked) format.
         Internal state uses active format; output params are always full-sky.
         """
+        self._require_native_grid('init_alternating_dirty_state')
         if solve_every is None:
             solve_every = {}
         if beam_anderson_history is None:
@@ -2243,6 +2308,7 @@ class Calibrator:
             Maximum number of RFI weight updates to perform. If None, updates
             continue throughout the fit.
         """
+        self._require_native_grid('init_joint_sky_beam_dirty_state')
         solve_every = self._joint_solve_every_or_default(solve_every)
 
         params_active = self._params_to_active_space(params)
@@ -3401,12 +3467,15 @@ class Calibrator:
         interp_px_all  = jnp.asarray(self.fwd._interp_px_all)   # (T, 4, P_sky)
         interp_wgt_all = jnp.asarray(self.fwd._interp_wgt_all)  # (T, 4, P_sky)
         rot_matrices   = jnp.asarray(self.rot_matrices, dtype=DTYPE_R_JAX)
-        A_sky          = jnp.asarray(self.A_sky,         dtype=DTYPE_R_JAX)
-        A_beam         = jnp.asarray(self.beam_model.A,  dtype=DTYPE_R_JAX)
+        # Geometry lives on the forward model's (node) grid.
+        A_sky          = jnp.asarray(self.fwd.A_sky,     dtype=DTYPE_R_JAX)
+        A_beam         = jnp.asarray(self.fwd.A_beam,    dtype=DTYPE_R_JAX)
         A_sky_pow      = A_sky  ** 2   # (F, M_sky)
         A_beam_pow     = A_beam ** 2   # (F, M_beam)
-        ntime          = int(self.ntime)
-        nfreq          = int(self.nfreq)
+        ntime          = int(self.rot_matrices.shape[0])
+        nfreq          = int(self.fwd.nfreq)
+        nyq_maps = ((self._nyq_Mt ** 2, self._nyq_Mf ** 2)
+                    if getattr(self, 'nyquist', None) is not None else None)
         LAMBDA_DAMP    = float(precond_damping)
 
         fwd = self.fwd  # capture for the closure
@@ -3414,6 +3483,10 @@ class Calibrator:
         def _diag_gn(sky_active, beam_full, log_amp, weights):
             # Common weight: sum baselines and absorb the |gain|² = exp(2·log_amp).
             W_tf = weights.sum(axis=2) * jnp.exp(2.0 * log_amp)   # (T, F)
+            if nyq_maps is not None:
+                # Native weights to node weights, through the squared maps
+                # (drops cross terms between nodes: a diagonal approximation).
+                W_tf = nyq_maps[0].T @ W_tf @ nyq_maps[1]
 
             # --- Sky diagonal (exact, fully analytical) ---
             beam_spec_h = fwd.beam_spec_horizon_from_coeffs_2d(beam_full, rot_matrices)
@@ -4433,7 +4506,7 @@ class Calibrator:
 
     @property
     def ntime(self) -> int:
-        return int(self.rot_matrices.shape[0])
+        return int(self.data.shape[0])
 
     @property
     def nbls(self) -> int:
