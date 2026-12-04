@@ -16,6 +16,7 @@ from .array import HERAArray
 from .beam import BeamModel
 from .basis import basis_project
 from .simulate import ForwardModel
+from . import nyquist as _nyq
 from .gains import apply_gains, init_gain_params
 from .rfi import (
     prepare_initial_channel_weights,
@@ -25,6 +26,20 @@ from .utils import DTYPE_R_JAX, DTYPE_R_NPY, DTYPE_C_JAX, C
 
 
 DEFAULT_JOINT_SOLVE_EVERY = {'gains': 4, 'rfi': 2}
+
+
+def _subset_freqs(model, f_nodes):
+    """Shallow copy of a Sky/BeamModel whose basis keeps only node channels.
+
+    Coefficients are unchanged (same modes), so parameters carry over.
+    """
+    import copy
+    out = copy.copy(model)
+    out.basis = copy.copy(model.basis)
+    out.basis.A = np.asarray(model.basis.A)[f_nodes]
+    if getattr(model, 'freqs', None) is not None:
+        out.freqs = np.asarray(model.freqs)[f_nodes]
+    return out
 
 
 class _StopFitFlag:
@@ -293,6 +308,8 @@ class Calibrator:
         method: str = '2d',
         t_chunk_size: int = 12,
         project_out_time_mean: bool = False,
+        nyquist: dict | None = None,
+        gain_refine_iters: int = 0,
     ):
         """
         Parameters
@@ -318,11 +335,30 @@ class Calibrator:
             idempotent and self-adjoint, so L-BFGS gradients remain exact;
             dirty-map adjoint steps remain exact when weights are constant in
             time and a good approximation otherwise.  Requires ``ntime > 1``.
+        nyquist : dict, optional
+            Evaluate the forward model only on band-limited (time, frequency)
+            nodes and expand to the native samples with fixed DPSS maps, as
+            built by :func:`newnucal.nyquist.build_resampler` (keys
+            ``t_nodes``, ``f_nodes``, ``Mt``, ``Mf``). Data, weights, gains and
+            the time-mean projector stay at native resolution, so per-channel
+            gains and soft RFI weights keep their meaning while the NUFFT cost
+            scales with the node count. ``self.rot_matrices`` then holds the
+            node times. Dirty-map solvers are not supported in this mode (use
+            CG, L-BFGS or Gauss-Newton).
+        gain_refine_iters : int, optional
+            Exact Gauss-Newton refinements applied after the closed-form
+            (log-ratio) gain solve; see :meth:`_refine_gains`. 0 keeps the
+            log-ratio estimate. The refinement makes each gain solve the exact
+            least-squares optimum (it matters when model phase errors approach
+            π, where the log ratio wraps), but it does not remove the floor
+            that alternating gains with sky/beam updates leaves; for that use
+            ``fit_joint_sky_beam_gn(gains='joint')``.
         """
         if method not in ('3d', '2d'):
             raise ValueError(f"method must be '3d' or '2d', got {method!r}")
         self.method = method
         self.t_chunk_size = t_chunk_size
+        self.gain_refine_iters = int(gain_refine_iters)
 
         self.freqs = jnp.array(freqs, dtype=DTYPE_R_JAX)
         self.rot_matrices = jnp.array(rot_matrices, dtype=DTYPE_R_JAX)
@@ -348,11 +384,32 @@ class Calibrator:
         sky_nside  = sky_model.nside
         self.beam_model = beam_model
 
+        # Optional band-limited node grid for the forward model.
+        self.nyquist = nyquist
+        self.rot_matrices_native = self.rot_matrices
+        fwd_sky, fwd_beam, fwd_freqs = sky_model, beam_model, freqs
+        if nyquist is not None:
+            t_nodes = np.asarray(nyquist['t_nodes'], dtype=int)
+            f_nodes = np.asarray(nyquist['f_nodes'], dtype=int)
+            Mt = np.asarray(nyquist['Mt'], dtype=DTYPE_R_NPY)
+            Mf = np.asarray(nyquist['Mf'], dtype=DTYPE_R_NPY)
+            ntime_n, nfreq_n = self.data.shape[:2]
+            if Mt.shape != (ntime_n, t_nodes.size) or Mf.shape != (nfreq_n, f_nodes.size):
+                raise ValueError(
+                    f"nyquist maps Mt {Mt.shape}, Mf {Mf.shape} do not match data "
+                    f"({ntime_n}, {nfreq_n}) and nodes ({t_nodes.size}, {f_nodes.size})")
+            self._nyq_Mt = jnp.array(Mt, dtype=DTYPE_R_JAX)
+            self._nyq_Mf = jnp.array(Mf, dtype=DTYPE_R_JAX)
+            self.rot_matrices = self.rot_matrices[t_nodes]
+            fwd_freqs = np.asarray(freqs)[f_nodes]
+            fwd_sky = _subset_freqs(sky_model, f_nodes)
+            fwd_beam = _subset_freqs(beam_model, f_nodes)
+
         self.fwd = ForwardModel(
             array,
-            sky_model,
-            beam_model,
-            freqs,
+            fwd_sky,
+            fwd_beam,
+            fwd_freqs,
             eps=eps,
             eta_max=eta_max,
             eta_padding=eta_padding,
@@ -393,6 +450,7 @@ class Calibrator:
         self._lbfgs_solver_cfg = None  # (maxiter, history_size, tol, linesearch)
         self._cg_adj = None            # cached gain-free adjoint for fit_sky_cg
         self._cg_adj_size = None
+        self._dec_gauge_geom = None    # cached declination geometry for the 'dec' gauge
 
         self.set_channel_weights(channel_weights)
         self.set_inv_noise_var(inv_noise_var)
@@ -423,6 +481,13 @@ class Calibrator:
             self._beam_update_fn    = self.fwd.accumulate_beam_update_3d
             self._combined_update_fn = self.fwd.accumulate_sky_and_beam_update_3d
 
+        if getattr(self, 'nyquist', None) is not None:
+            # Forward model on the nodes, expanded to native (t, f) samples.
+            Mt, Mf = self._nyq_Mt, self._nyq_Mf
+            base_sim, base_var = sim_fn, var_beam_sim_fn
+            sim_fn = lambda sc, rm: _nyq.apply_tf(Mt, Mf, base_sim(sc, rm))
+            var_beam_sim_fn = lambda sc, bc, rm: _nyq.apply_tf(Mt, Mf, base_var(sc, bc, rm))
+
         if self.project_out_time_mean:
             # P(x) = x − mean_t(x) applied to every simulated visibility, so
             # all consumers (loss, residuals, gain solve, static-sky cache,
@@ -446,6 +511,13 @@ class Calibrator:
         self._fit_gains_linear_cache = None
         self._fit_gains_linear_variable_beam_cache = None
         self._variable_beam_eval_cache = None
+
+    def _require_native_grid(self, what):
+        if getattr(self, 'nyquist', None) is not None:
+            raise NotImplementedError(
+                f"{what} uses per-sample dirty-map adjoints and does not support the "
+                "nyquist node grid; use fit_sky_cg, fit_joint_sky_beam_lbfgs or "
+                "fit_joint_sky_beam_gn")
 
     def _get_active_size(self):
         """Return number of active pixels after masking."""
@@ -1449,6 +1521,8 @@ class Calibrator:
         XTX = XTX + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
 
         theta = jnp.linalg.solve(XTX, Xy[..., None])[..., 0]
+        log_amp, theta = self._refine_gains(
+            vis_model, data_for_fit, weights, log_amp, theta, X)
 
         gain_params = {
             'log_amp': log_amp.astype(DTYPE_R_JAX),
@@ -1562,6 +1636,8 @@ class Calibrator:
         XTX = XTX + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
 
         theta = jnp.linalg.solve(XTX, Xy[..., None])[..., 0]
+        log_amp, theta = self._refine_gains(
+            vis_model, data_for_fit, weights, log_amp, theta, X)
 
         gain_params = {
             'log_amp': log_amp.astype(DTYPE_R_JAX),
@@ -1579,6 +1655,56 @@ class Calibrator:
         )
         loss = jnp.sum(weights * jnp.abs(data_for_fit - vis_cal) ** 2)
         return gain_params, loss
+
+    def _refine_gains(self, vis_model, data, weights, log_amp, theta, X):
+        """Exact Gauss-Newton refinement of the per-(t, f) gain parameters.
+
+        The log-ratio estimate (weighted mean of log(data/model) over
+        baselines) is not the least-squares optimum when the model is
+        imperfect: it weights log-errors, not visibility errors, and wraps
+        phases beyond π. With m = g V and r = d - m, the Gauss-Newton normal
+        equations decouple amplitude from phase,
+
+            δ log_amp = Σ w Re(m* r) / Σ w |m|²
+            δ θ = (Xᵀ D X)⁻¹ Xᵀ (w Im(m* r)),   D = w |m|²,  θ = (phase, φ_E, φ_N)
+
+        Each (t, f) keeps a step only if it lowers that channel's loss, and
+        halves its step length after a rejection.
+        Runs ``self.gain_refine_iters`` times (0 = log-ratio estimate only).
+        """
+        n_iter = int(getattr(self, 'gain_refine_iters', 0))
+        if n_iter <= 0:
+            return log_amp, theta
+
+        def model_of(la, th):
+            phs = jnp.einsum('tfk,bk->tfb', th, X)
+            return vis_model * jnp.exp(la[..., None] + 1j * phs)
+
+        def local_loss(m):
+            return jnp.sum(weights * jnp.abs(data - m) ** 2, axis=2)
+
+        m = model_of(log_amp, theta)
+        cur = local_loss(m)
+        alpha = jnp.ones_like(log_amp)          # per-(t, f) step length
+        for _ in range(n_iter):
+            r = data - m
+            p = weights * jnp.abs(m) ** 2
+            mr = jnp.conj(m) * r * weights
+            d_la = jnp.sum(mr.real, axis=2) / (jnp.sum(p, axis=2) + 1e-30)
+            XtDX = jnp.einsum('bk,tfb,bl->tfkl', X, p, X) + 1e-10 * jnp.eye(3, dtype=DTYPE_R_JAX)
+            d_th = jnp.linalg.solve(XtDX, jnp.einsum('bk,tfb->tfk', X, mr.imag)[..., None])[..., 0]
+            la_new = log_amp + alpha * d_la
+            th_new = theta + alpha[..., None] * d_th
+            m_new = model_of(la_new, th_new)
+            new = local_loss(m_new)
+            ok = new < cur
+            # Halve the step where it was rejected; restore it where accepted.
+            alpha = jnp.where(ok, jnp.minimum(2.0 * alpha, 1.0), 0.5 * alpha)
+            log_amp = jnp.where(ok, la_new, log_amp)
+            theta = jnp.where(ok[..., None], th_new, theta)
+            m = jnp.where(ok[..., None], m_new, m)
+            cur = jnp.where(ok, new, cur)
+        return log_amp, theta
 
     def _recompile_jit(self):
         """Recompile cached-beam JIT functions after precomputed arrays change."""
@@ -1605,6 +1731,9 @@ class Calibrator:
         # Invalidate cached CG adjoint (geometry/masks changed).
         self._cg_adj = None
         self._cg_adj_size = None
+        self._dec_gauge_geom = None
+        self._gn_step_fn = None
+        self._gn_diag_fn = None
 
     def compute_adjoint_updates(self, sky_coeffs, residual_vis, update_mode='both', **kwargs):
         """Unified interface for sky/beam adjoint updates.
@@ -1665,6 +1794,7 @@ class Calibrator:
         residual linearisation. For tight control, use mode='sky' and
         mode='beam' separately with re-solved gains between.
         """
+        self._require_native_grid('compute_adjoint_updates')
         if update_mode == 'sky':
             step_size = kwargs.get('step_size', 1.0)
             beam_reg = kwargs.get('beam_reg', 1e-3)
@@ -1715,6 +1845,7 @@ class Calibrator:
 
         Parameters are always returned in full-sky format.
         """
+        self._require_native_grid('fit_beam_dirty')
         params_input = params
         params = self._params_to_active_space(params)
 
@@ -1814,7 +1945,7 @@ class Calibrator:
         beam_weights = np.zeros(npix_beam_full, dtype=DTYPE_R_NPY)
 
         # For each time, accumulate contributions from sky pixels that illuminate each beam pixel
-        for tind in range(self.ntime):
+        for tind in range(int(self.fwd._beam_spec_horizon_all.shape[0])):
             beam_spec_h = np.asarray(self.fwd._beam_spec_horizon_all[tind], dtype=DTYPE_R_NPY)
             weight_per_sky = (beam_spec_h ** 2).sum(axis=-1)  # (npix_sky, )
 
@@ -1856,6 +1987,7 @@ class Calibrator:
         best_loss : float
             Best loss achieved (computed on adjusted data if subtract_static_sky=True).
         """
+        self._require_native_grid('fit_sky_dirty')
         if subtract_static_sky:
             if not self._static_sky_cached:
                 raise RuntimeError("Static sky not cached. Call cache_static_sky_coeffs() first.")
@@ -2037,8 +2169,8 @@ class Calibrator:
             # the Rayleigh scale), otherwise a strong prior leaves the
             # preconditioner badly mismatched and CG stalls.
             w_pf = np.zeros(
-                (self._get_active_size(), self.nfreq), dtype=DTYPE_R_NPY)
-            for tind in range(self.ntime):
+                (self._get_active_size(), self.fwd.nfreq), dtype=DTYPE_R_NPY)
+            for tind in range(int(self.fwd._beam_spec_horizon_all.shape[0])):
                 bsh = np.asarray(
                     self.fwd._beam_spec_horizon_all[tind], dtype=DTYPE_R_NPY)
                 w_pf += bsh ** 2
@@ -2046,7 +2178,7 @@ class Calibrator:
             c_units = max(scale, 1e-300) / max(float(w_pf.mean()), 1e-300)
             w_pf_inv = jnp.array(
                 1.0 / (c_units * w_pf + float(lam)), dtype=DTYPE_R_JAX)
-            A_sky_j = jnp.array(self.A_sky, dtype=DTYPE_R_JAX)
+            A_sky_j = jnp.array(self.fwd.A_sky, dtype=DTYPE_R_JAX)   # node frequencies
             M = jax.jit(lambda p: ((p @ A_sky_j.T) * w_pf_inv) @ A_sky_j)
 
         def _objective(s, data_loss):
@@ -2099,6 +2231,7 @@ class Calibrator:
         Input params can be in full-sky or active (masked) format.
         Internal state uses active format; output params are always full-sky.
         """
+        self._require_native_grid('init_alternating_dirty_state')
         if solve_every is None:
             solve_every = {}
         if beam_anderson_history is None:
@@ -2239,6 +2372,7 @@ class Calibrator:
             Maximum number of RFI weight updates to perform. If None, updates
             continue throughout the fit.
         """
+        self._require_native_grid('init_joint_sky_beam_dirty_state')
         solve_every = self._joint_solve_every_or_default(solve_every)
 
         params_active = self._params_to_active_space(params)
@@ -3397,12 +3531,15 @@ class Calibrator:
         interp_px_all  = jnp.asarray(self.fwd._interp_px_all)   # (T, 4, P_sky)
         interp_wgt_all = jnp.asarray(self.fwd._interp_wgt_all)  # (T, 4, P_sky)
         rot_matrices   = jnp.asarray(self.rot_matrices, dtype=DTYPE_R_JAX)
-        A_sky          = jnp.asarray(self.A_sky,         dtype=DTYPE_R_JAX)
-        A_beam         = jnp.asarray(self.beam_model.A,  dtype=DTYPE_R_JAX)
+        # Geometry lives on the forward model's (node) grid.
+        A_sky          = jnp.asarray(self.fwd.A_sky,     dtype=DTYPE_R_JAX)
+        A_beam         = jnp.asarray(self.fwd.A_beam,    dtype=DTYPE_R_JAX)
         A_sky_pow      = A_sky  ** 2   # (F, M_sky)
         A_beam_pow     = A_beam ** 2   # (F, M_beam)
-        ntime          = int(self.ntime)
-        nfreq          = int(self.nfreq)
+        ntime          = int(self.rot_matrices.shape[0])
+        nfreq          = int(self.fwd.nfreq)
+        nyq_maps = ((self._nyq_Mt ** 2, self._nyq_Mf ** 2)
+                    if getattr(self, 'nyquist', None) is not None else None)
         LAMBDA_DAMP    = float(precond_damping)
 
         fwd = self.fwd  # capture for the closure
@@ -3410,6 +3547,10 @@ class Calibrator:
         def _diag_gn(sky_active, beam_full, log_amp, weights):
             # Common weight: sum baselines and absorb the |gain|² = exp(2·log_amp).
             W_tf = weights.sum(axis=2) * jnp.exp(2.0 * log_amp)   # (T, F)
+            if nyq_maps is not None:
+                # Native weights to node weights, through the squared maps
+                # (drops cross terms between nodes: a diagonal approximation).
+                W_tf = nyq_maps[0].T @ W_tf @ nyq_maps[1]
 
             # --- Sky diagonal (exact, fully analytical) ---
             beam_spec_h = fwd.beam_spec_horizon_from_coeffs_2d(beam_full, rot_matrices)
@@ -3552,6 +3693,22 @@ class Calibrator:
             basis span, so a per-channel exchange would NOT preserve
             visibilities.  Requires ``sky_coeffs`` in ``params``.
 
+        ``'dec'`` (**visibility-preserving**, up to beam interpolation)
+            Earth rotation keeps each sky pixel on a fixed declination, so
+            its track crosses only topocentric beam pixels at that same
+            declination. Any positive function h(δ) can therefore be moved
+            between sky and beam, ``S_p -> S_p / h(δ_p)``,
+            ``B_q -> B_q · h(δ_q)``, without changing a single visibility,
+            for any set of times: Earth rotation breaks the sky/beam
+            degeneracy only in hour angle. This projection picks h so that
+            the beam matches the reference beam (``degen_params
+            ['beam_coeffs']``, or the BeamModel's initial beam when
+            ``degen_params`` is None) in a least-squares sense on each
+            declination ring, weighted by how often sky tracks visit each
+            beam pixel. h is frequency independent, so both sides stay
+            exactly in their spectral bases. See :meth:`dec_gauge_scale`.
+            Requires ``sky_coeffs`` and ``beam_coeffs``.
+
         ``'tip_tilt'`` (**gauge fix only — not visibility-preserving**)
             ``(t,f)``-mean of ``phi`` (one scalar per spatial axis) is a
             shallow direction in parameter space the optimizer drifts in when
@@ -3615,6 +3772,20 @@ class Calibrator:
             params['sky_coeffs'] = (sky_spec * jnp.exp(-shift_s)[None, :]) @ A_sky
             params['log_amp'] = sol_log_amp + shift_s[None, :]
 
+        if 'dec' in which:
+            if params.get('sky_coeffs') is None or params.get('beam_coeffs') is None:
+                raise ValueError("'dec' gauge needs both sky_coeffs and beam_coeffs")
+            ref_beam = None if degen_params is None else degen_params.get('beam_coeffs')
+            h_sky, h_beam = self.dec_gauge_scale(params['beam_coeffs'], ref_beam)
+            sky = jnp.asarray(params['sky_coeffs'], dtype=DTYPE_R_JAX)
+            if sky.shape[0] != self._npix_full and self._pixel_indices is not None:
+                h_sky = h_sky[np.asarray(self._pixel_indices)]
+            params['sky_coeffs'] = sky / jnp.asarray(h_sky, dtype=DTYPE_R_JAX)[:, None]
+            beam = jnp.asarray(params['beam_coeffs'], dtype=DTYPE_R_JAX)
+            if self.beam_mask is not None and beam.shape[0] == int(self.beam_mask.sum()):
+                h_beam = h_beam[np.asarray(self.fwd._beam_indices)]
+            params['beam_coeffs'] = beam * jnp.asarray(h_beam, dtype=DTYPE_R_JAX)[:, None]
+
         if 'tip_tilt' in which:
             sol_phi = jnp.asarray(params['phi'], dtype=DTYPE_R_JAX)
             sol_mean_phi = jnp.mean(sol_phi, axis=(0, 2))       # (2,)
@@ -3668,6 +3839,325 @@ class Calibrator:
 
         log_amp_new = log_amp + shift[None, :]
         return bc_new, log_amp_new
+
+    # ------------------------------------------------------------------
+    # Declination gauge (sky <-> beam exchange that Earth rotation can't break)
+    # ------------------------------------------------------------------
+
+    def _dec_gauge_geometry(self):
+        """Declinations of sky and beam pixels, and beam-pixel visit weights.
+
+        Cached; invalidated by :meth:`_recompile_jit` (mask/geometry changes).
+        """
+        if self._dec_gauge_geom is not None:
+            return self._dec_gauge_geom
+        eq = np.asarray(self.fwd._eq_coords_full, dtype=np.float64)   # (3, npix_full)
+        dec_sky = np.arcsin(np.clip(eq[2], -1.0, 1.0))
+        rings = np.unique(np.round(dec_sky, 10))
+        # The celestial pole is fixed in the topocentric frame (to precession).
+        pole = np.asarray(self.rot_matrices[0], dtype=np.float64) @ np.array([0.0, 0.0, 1.0])
+        nside_b = int(self.beam_model.nside)
+        npix_b = healpy.nside2npix(nside_b)
+        vb = np.array(healpy.pix2vec(nside_b, np.arange(npix_b)))
+        dec_beam = np.arcsin(np.clip(pole @ vb, -1.0, 1.0))
+        # How much each beam pixel is used by the forward model: interpolation
+        # weight times horizon, summed over every sky pixel and time.
+        px = np.asarray(self.fwd._interp_px_all)                       # (T, 4, P)
+        wgt = np.asarray(self.fwd._interp_wgt_all, dtype=np.float64)   # (T, 4, P)
+        hor = np.asarray(self.fwd._horizon_all, dtype=np.float64)      # (T, P)
+        visit = np.zeros(npix_b)
+        np.add.at(visit, px.ravel(), (wgt * hor[:, None, :]).ravel())
+        # Each beam pixel belongs to the sky ring of nearest declination.
+        j = np.clip(np.searchsorted(rings, dec_beam), 1, len(rings) - 1)
+        nearer_lo = (dec_beam - rings[j - 1]) < (rings[j] - dec_beam)
+        ring_of_beam = np.where(nearer_lo, j - 1, j)
+        self._dec_gauge_geom = dict(
+            dec_sky=dec_sky, dec_beam=dec_beam, rings=rings,
+            ring_of_beam=ring_of_beam, visit=visit,
+        )
+        return self._dec_gauge_geom
+
+    def dec_gauge_scale(self, beam_coeffs, reference_beam=None, smooth_order=None, reg=0.0):
+        """Declination profile h(δ) that brings ``beam_coeffs`` to the reference.
+
+        The exchange ``S_p -> S_p / h(δ_p)``, ``B_q -> B_q h(δ_q)`` leaves all
+        visibilities unchanged (see ``remove_degen(which=('dec',))``). On each
+        sky declination ring r, h is the least-squares ratio
+
+            h_r = (Σ_q v_q Σ_ν B_q(ν) R_q(ν) + μ)  /  (Σ_q v_q Σ_ν B_q(ν)² + μ)
+
+        over the beam pixels q nearest that ring, with v_q the visit weight,
+        B the beam and R the reference beam (default: the BeamModel's initial
+        beam). h is linearly interpolated in δ between rings, so sky pixels
+        (which lie on rings) and beam pixels see the same function.
+
+        Parameters
+        ----------
+        beam_coeffs : array, full or active beam coefficients
+        reference_beam : array, optional
+            Full or active reference beam coefficients.
+        smooth_order : int or None
+            Degree of the Legendre polynomial in δ fitted to log h (weighted by
+            each ring's beam power). The exchange preserves visibilities only
+            to the extent h is smooth across a beam pixel, so ring-by-ring
+            ratios (``None``) are exact only for a clean beam.
+        reg : float
+            Ridge toward h = 1, relative to the brightest ring's reference
+            power: ``h_r = (num_r + μ) / (den_r + μ)``, ``μ = reg · max_r
+            Σ v R²``. Pins h near 1 on rings the reference beam is faint on,
+            where the data cannot constrain it; it also biases h there when
+            the true profile differs from 1. Default 0 (exact ring ratios).
+
+        Returns
+        -------
+        h_sky : ndarray, (npix_sky_full,)
+        h_beam : ndarray, (npix_beam_full,)
+        """
+        g = self._dec_gauge_geometry()
+        A_b = np.asarray(self.beam_model.A, dtype=np.float64)
+        B = np.asarray(self._beam_coeffs_full(beam_coeffs), dtype=np.float64) @ A_b.T
+        if reference_beam is None:
+            ref = np.asarray(self.beam_model.coeffs, dtype=np.float64)
+        else:
+            ref = np.asarray(self._beam_coeffs_full(reference_beam), dtype=np.float64)
+        R = ref @ A_b.T
+        nr = len(g['rings'])
+        num = np.bincount(g['ring_of_beam'], g['visit'] * np.sum(B * R, axis=1), minlength=nr)
+        den = np.bincount(g['ring_of_beam'], g['visit'] * np.sum(B * B, axis=1), minlength=nr)
+        ref_pow = np.bincount(g['ring_of_beam'], g['visit'] * np.sum(R * R, axis=1), minlength=nr)
+        # Ridge toward h = 1: rings where the reference beam is faint barely
+        # affect the visibilities and their ratio is noise; without the ridge a
+        # near-zero ratio there divides those sky pixels by ~0.
+        mu = reg * max(float(ref_pow.max()), 1e-300)
+        ok = (den + mu) > 1e-12 * max(float((den + mu).max()), 1e-300)
+        if not np.any(ok):
+            return np.ones_like(g['dec_sky']), np.ones_like(g['dec_beam'])
+        h_all = np.where(ok, (num + mu) / np.where(ok, den + mu, 1.0), 0.0)
+        # A ring where the beam is anti-correlated with the reference (faint,
+        # sidelobe or noise-dominated rings) has no positive rescaling; drop
+        # it and interpolate h across it from its neighbours.
+        ok &= h_all > 0
+        if not np.any(ok):
+            return np.ones_like(g['dec_sky']), np.ones_like(g['dec_beam'])
+        d_r = g['rings'][ok]
+        h_r = h_all[ok]
+        if smooth_order is not None and ok.sum() > smooth_order + 1:
+            # The exchange is exact only for h smooth on the scale of the beam
+            # interpolation (a sky pixel's track samples beam pixels a fraction
+            # of a beam pixel off its ring). Ratios on noisy rings are jagged,
+            # so fit log h with a low-order polynomial in δ, weighted by den.
+            c = np.polynomial.legendre.legfit(
+                d_r / (np.pi / 2), np.log(h_r), smooth_order, w=np.sqrt(den[ok]))
+            h_r = np.exp(np.polynomial.legendre.legval(d_r / (np.pi / 2), c))
+        return np.interp(g['dec_sky'], d_r, h_r), np.interp(g['dec_beam'], d_r, h_r)
+
+    # ------------------------------------------------------------------
+    # Joint sky+beam Gauss-Newton (Levenberg-Marquardt) with CG inner solves
+    # ------------------------------------------------------------------
+
+    def _build_gn_step(self):
+        """Jit'd LM step: linearise the sky+beam model once, solve the damped
+        normal equations by preconditioned CG, return the update."""
+        from jax.scipy.sparse.linalg import cg as _cg
+
+        gain_keys = self._GAIN_PARAM_KEYS
+        bls2 = self.bls[:, :2]
+
+        def model_w(x, gp, sqw):
+            # Gains come from x when they are being fitted jointly, else gp.
+            g = {k: x[k] if k in x else gp[k] for k in gain_keys}
+            bfull = self._beam_coeffs_full(x['beam_coeffs'])
+            vis = self._var_beam_sim_fn(x['sky_coeffs'], bfull, self.rot_matrices)
+            return sqw * apply_gains(vis, g['log_amp'], g['phase'], g['phi'], self.bls)
+
+        def step(x, gp, weights, diag, lam, tol, maxiter, gain_floor):
+            sqw = jnp.sqrt(weights)
+            f = lambda xx: model_w(xx, gp, sqw)
+            m0, vjp_fn = jax.vjp(f, x)
+            _, jvp_fn = jax.linearize(f, x)
+            # vjp at a real primal with complex cotangent c returns Re(J^T c);
+            # the adjoint Re(J^H c) is therefore vjp(conj(c)) (as in fit_sky_cg).
+            adj = lambda c: vjp_fn(jnp.conj(c))[0]
+            b = adj(sqw * self.data - m0)
+            if 'log_amp' in x:
+                # Exact Gauss-Newton diagonal for the gain parameters:
+                # d m / d log_amp = d m / d(i phase) = m, d m / d phi_x = i b_x m.
+                p = jnp.abs(m0) ** 2                                   # (T, F, B)
+                d_amp = p.sum(axis=2)
+                d_phi = jnp.einsum('tfb,bx->txf', p, bls2 ** 2)
+                fl = lambda d: jnp.maximum(d, gain_floor * jnp.max(d) + 1e-30)
+                diag = dict(diag, log_amp=fl(d_amp), phase=fl(d_amp), phi=fl(d_phi))
+
+            def normal(d):
+                out = adj(jvp_fn(d))
+                return jax.tree.map(lambda o, dd, dg: o + lam * dg * dd, out, d, diag)
+
+            precond = lambda v: jax.tree.map(lambda vv, dg: vv / ((1.0 + lam) * dg), v, diag)
+            x0 = jax.tree.map(jnp.zeros_like, x)
+            delta, _ = _cg(normal, b, x0=x0, tol=tol, maxiter=maxiter, M=precond)
+            return delta
+
+        return jax.jit(step, static_argnames=('maxiter',))
+
+    def fit_joint_sky_beam_gn(
+        self,
+        params,
+        n_outer: int = 10,
+        cg_maxiter: int = 40,
+        cg_tol: float = 1e-6,
+        lm_lambda: float = 1e-2,
+        lm_up: float = 4.0,
+        lm_down: float = 3.0,
+        max_retries: int = 5,
+        precond_damping: float = 1e-4,
+        gains: str = 'joint',
+        rtol: float = 0.0,
+        verbose: bool = False,
+    ):
+        """Joint sky+beam(+gain) Levenberg-Marquardt with CG inner solves.
+
+        The model is bilinear in (sky, beam). Alternating sky/beam updates
+        converge at a rate set by the angle between the two Jacobians, which
+        is zero along the declination gauge and small along the spectral
+        sky/beam exchange, so they zig-zag across these valleys. A
+        Gauss-Newton step solves for the coupled update
+
+            (Re J^H J + λ D) δ = Re J^H r,     J = ∂(√w · g · V)/∂x
+
+        by preconditioned CG (one JVP + one VJP per CG iteration on a single
+        linearisation), with D the diagonal Gauss-Newton curvature (also the
+        CG preconditioner). λ adapts (Levenberg-Marquardt): divided by
+        ``lm_down`` after an accepted step, multiplied by ``lm_up`` and the
+        step re-solved after a rejected one. The damping also bounds motion
+        along exact null directions (declination gauge, per-channel scale
+        exchanges). Pin those afterwards with :meth:`remove_degen` (e.g.
+        ``which=('log_amp', 'dec')``); re-pinning inside the loop does not
+        work, because the declination exchange is exact only up to beam
+        interpolation, which costs more than the loss at convergence.
+
+        Gains (``gains``):
+
+        ``'joint'`` (default)
+            x = (sky, beam, log_amp, phase, phi): gains are linearised with
+            the rest. Recommended: the per-(t, f) gain degeneracies trade
+            against sky and beam directions (amplitude against per-channel
+            scale, phase gradient against apparent position), so alternating
+            gain and sky/beam blocks stalls at a loss floor (~3e-3 of the data
+            power in closed-loop tests) even with exact least-squares gain
+            solves (``gain_refine_iters``).
+        ``'closed_form'``
+            Gains held inside a step and re-solved with
+            :meth:`fit_gains_linear_variable_beam` after each accepted step.
+        ``'fixed'``
+            Gains held at their input values.
+
+        Weights (channel/RFI/noise) are fixed for the whole call.
+
+        Parameters
+        ----------
+        params : dict with sky_coeffs, beam_coeffs, log_amp, phase, phi
+        n_outer : int
+            Maximum number of LM steps.
+        cg_maxiter, cg_tol : CG controls per step.
+        lm_lambda : initial damping, relative to D.
+        lm_up, lm_down : damping multipliers on rejection / acceptance.
+        max_retries : rejected re-solves allowed per step before stopping.
+        precond_damping : floor of D relative to its maximum (as in the
+            L-BFGS preconditioner); keeps D invertible on unconstrained pixels.
+        gains : {'joint', 'closed_form', 'fixed'}
+        rtol : stop when an accepted step lowers the loss by less than
+            ``rtol`` of its current value.
+
+        Returns
+        -------
+        params_full : dict
+            Sky and beam in full (un-masked) form; gains as fitted.
+        loss : float
+            Final weighted loss. The per-step history (loss, λ, wall time)
+            is in ``self.last_gn_history``.
+        """
+        import time as _time
+
+        if gains not in ('joint', 'closed_form', 'fixed'):
+            raise ValueError(f"gains must be 'joint', 'closed_form' or 'fixed', got {gains!r}")
+        if getattr(self, '_gn_step_fn', None) is None:
+            self._gn_step_fn = self._build_gn_step()
+        if (getattr(self, '_gn_diag_fn', None) is None
+                or getattr(self, '_gn_diag_damping', None) != precond_damping):
+            self._gn_diag_fn = self._make_lbfgs_diag_gn_fn(precond_damping)
+            self._gn_diag_damping = precond_damping
+
+        params_in_sky_full = params.get('sky_coeffs')
+        sky = jnp.asarray(self._ensure_sky_is_active(params['sky_coeffs']), dtype=DTYPE_R_JAX)
+        beam_full = self._beam_coeffs_full(params['beam_coeffs'])
+        beam = beam_full[self.fwd._beam_indices] if self.beam_mask is not None else beam_full
+        x = {'sky_coeffs': sky, 'beam_coeffs': jnp.asarray(beam, dtype=DTYPE_R_JAX)}
+        gp = {k: jnp.asarray(params[k], dtype=DTYPE_R_JAX) for k in self._GAIN_PARAM_KEYS}
+        weights = self._effective_weights()
+        floor = DTYPE_R_JAX(precond_damping)
+
+        def loss_of(xx, g):
+            g = {k: xx.get(k, g[k]) for k in self._GAIN_PARAM_KEYS}
+            return float(self._jit_loss_variable_beam(
+                {'sky_coeffs': xx['sky_coeffs'],
+                 'beam_coeffs': self._beam_coeffs_full(xx['beam_coeffs']), **g},
+                weights))
+
+        if gains == 'closed_form':
+            gp, _ = self.fit_gains_linear_variable_beam(x['sky_coeffs'], x['beam_coeffs'])
+        if gains == 'joint':
+            x.update(gp)
+        loss = loss_of(x, gp)
+        lam = float(lm_lambda)
+        t0 = _time.perf_counter()
+        history = [dict(step=0, loss=loss, lam=lam, t=0.0, accepted=True)]
+        if verbose:
+            print(f"  [gn 000]: loss={loss:.6e}")
+
+        for outer in range(1, n_outer + 1):
+            la = x.get('log_amp', gp['log_amp'])
+            scales = self._gn_diag_fn(x['sky_coeffs'], self._beam_coeffs_full(x['beam_coeffs']),
+                                      la, weights)
+            diag = {'sky_coeffs': 1.0 / scales['sky_coeffs'] ** 2,
+                    'beam_coeffs': 1.0 / scales['beam_coeffs'] ** 2}
+            accepted = False
+            for _ in range(max_retries + 1):
+                delta = self._gn_step_fn(x, gp, weights, diag,
+                                         DTYPE_R_JAX(lam), DTYPE_R_JAX(cg_tol),
+                                         maxiter=int(cg_maxiter), gain_floor=floor)
+                x_new = jax.tree.map(lambda a, d: a + d, x, delta)
+                loss_new = loss_of(x_new, gp)
+                if np.isfinite(loss_new) and loss_new < loss:
+                    accepted = True
+                    lam = max(lam / lm_down, 1e-12)
+                    break
+                lam *= lm_up
+            if not accepted:
+                history.append(dict(step=outer, loss=loss, lam=lam,
+                                    t=_time.perf_counter() - t0, accepted=False))
+                if verbose:
+                    print(f"  [gn {outer:03d}]: no decrease after {max_retries} retries; stopping")
+                break
+            drop = loss - loss_new
+            x, loss = x_new, loss_new
+            if gains == 'closed_form':
+                gp, loss = self.fit_gains_linear_variable_beam(x['sky_coeffs'], x['beam_coeffs'])
+            history.append(dict(step=outer, loss=loss, lam=lam,
+                                t=_time.perf_counter() - t0, accepted=True))
+            if verbose:
+                print(f"  [gn {outer:03d}]: loss={loss:.6e}  lam={lam:.2e}  "
+                      f"t={history[-1]['t']:.1f}s")
+            if rtol > 0 and drop < rtol * loss:
+                break
+
+        self.last_gn_history = history
+        gp = {k: x.get(k, gp[k]) for k in self._GAIN_PARAM_KEYS}
+        beam_full_out = self._beam_coeffs_full(x['beam_coeffs'])
+        final = {'sky_coeffs': x['sky_coeffs'], 'beam_coeffs': beam_full_out,
+                 'log_ch_weights': self.log_ch_weights, **gp}
+        params_full = self._params_to_full_space(final, {'sky_coeffs': params_in_sky_full})
+        params_full['beam_coeffs'] = beam_full_out
+        return params_full, float(loss)
 
     def fit_joint_sky_beam_lbfgs(
         self,
@@ -3886,7 +4376,7 @@ class Calibrator:
             'log_ch_weights': self.log_ch_weights,
             **gain_params,
         }
-        params_full = self._params_to_full_space(final, params_in_sky_full)
+        params_full = self._params_to_full_space(final, {'sky_coeffs': params_in_sky_full})
         params_full['beam_coeffs'] = beam_coeffs_full   # ensure full beam, not active
         loss = float(self.calc_loss(params_full, explicit_beam=True))
         return params_full, loss
@@ -4082,7 +4572,7 @@ class Calibrator:
 
     @property
     def ntime(self) -> int:
-        return int(self.rot_matrices.shape[0])
+        return int(self.data.shape[0])
 
     @property
     def nbls(self) -> int:
