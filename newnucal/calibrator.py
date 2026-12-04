@@ -4071,15 +4071,41 @@ class Calibrator:
             vis = self._var_beam_sim_fn(x['sky_coeffs'], bfull, self.rot_matrices)
             return sqw * apply_gains(vis, g['log_amp'], g['phase'], g['phi'], self.bls)
 
-        def step(x, gp, weights, diag, lam, tol, maxiter, gain_floor):
+        def step(x, gp, weights, diag, lam, tol, maxiter, gain_floor, prior_w, prior_ref,
+                 smooth_w, nb, nb_ok, sky_w, sky_ref, project=False):
+            # roughness Σ_edges w_s (Δ(beam - ref))²: gradient/Hessian action
+            def lap(v):                                   # (npix, nmodes)
+                dv = (v[:, None, :] - v[nb]) * nb_ok[:, :, None]
+                return 2.0 * smooth_w * dv.sum(axis=1)
             sqw = jnp.sqrt(weights)
             f = lambda xx: model_w(xx, gp, sqw)
             m0, vjp_fn = jax.vjp(f, x)
             _, jvp_fn = jax.linearize(f, x)
+            if project:
+                # Variable projection (Kaufman): the gains are re-solved after
+                # every step, so remove from the model derivative and the
+                # residual their span at each (t, ν): ∂m/∂log_amp = m,
+                # ∂m/∂phase = i m, ∂m/∂phi_x,y = i b_x,y m (real parameters,
+                # real inner product Re<a, b>). J_vp = P⊥ J.
+                G = jnp.stack([m0, 1j * m0, 1j * bls2[:, 0] * m0, 1j * bls2[:, 1] * m0])
+                gram = jnp.einsum('ktfb,ltfb->tfkl', jnp.conj(G), G).real
+                eps = 1e-12 * jnp.trace(gram, axis1=2, axis2=3)[..., None, None] + 1e-300
+                gram_inv = jnp.linalg.inv(gram + eps * jnp.eye(4))
+                def perp(v):
+                    c = jnp.einsum('tfkl,tfl->tfk', gram_inv,
+                                   jnp.einsum('ktfb,tfb->tfk', jnp.conj(G), v).real)
+                    return v - jnp.einsum('tfk,ktfb->tfb', c, G)
+            else:
+                perp = lambda v: v
             # vjp at a real primal with complex cotangent c returns Re(J^T c);
             # the adjoint Re(J^H c) is therefore vjp(conj(c)) (as in fit_sky_cg).
-            adj = lambda c: vjp_fn(jnp.conj(c))[0]
+            # P⊥ is a real-orthogonal projector, so (P⊥ J)^T (P⊥ J) = J^T P⊥ J.
+            adj = lambda c: vjp_fn(jnp.conj(perp(c)))[0]
             b = adj(sqw * self.data - m0)
+            # Tikhonov beam prior Σ w (beam - ref)²: gradient and curvature.
+            b = dict(b, beam_coeffs=b['beam_coeffs'] - prior_w * (x['beam_coeffs'] - prior_ref)
+                     - lap(x['beam_coeffs'] - prior_ref),
+                     sky_coeffs=b['sky_coeffs'] - sky_w * (x['sky_coeffs'] - sky_ref))
             if 'log_amp' in x:
                 # Exact Gauss-Newton diagonal for the gain parameters:
                 # d m / d log_amp = d m / d(i phase) = m, d m / d phi_x = i b_x m.
@@ -4091,6 +4117,9 @@ class Calibrator:
 
             def normal(d):
                 out = adj(jvp_fn(d))
+                out = dict(out, beam_coeffs=out['beam_coeffs'] + prior_w * d['beam_coeffs']
+                           + lap(d['beam_coeffs']),
+                           sky_coeffs=out['sky_coeffs'] + sky_w * d['sky_coeffs'])
                 return jax.tree.map(lambda o, dd, dg: o + lam * dg * dd, out, d, diag)
 
             precond = lambda v: jax.tree.map(lambda vv, dg: vv / ((1.0 + lam) * dg), v, diag)
@@ -4098,7 +4127,38 @@ class Calibrator:
             delta, _ = _cg(normal, b, x0=x0, tol=tol, maxiter=maxiter, M=precond)
             return delta
 
-        return jax.jit(step, static_argnames=('maxiter',))
+        return jax.jit(step, static_argnames=('maxiter', 'project'))
+
+    def sky_prior_weight(self, sky_ref, frac_error, floor=1e-3):
+        """Wiener weights for ``fit_joint_sky_beam_gn(sky_prior_weight=...)``.
+
+        Models the reference sky's error as independent per coefficient with
+        standard deviation ``frac_error * |sky_ref|`` (floored at ``floor``
+        times the largest |sky_ref|, so empty pixels still get a finite
+        prior) and returns 1 / variance on the active sky coefficients.
+
+        This is the correct weight when the loss is a χ², i.e. the noise has
+        been set with :meth:`set_noise_sigma` (or ``set_inv_noise_var``). With
+        the default unit noise variance, multiply by the per-visibility noise
+        variance E|n|².
+
+        Without a sky prior the weakly measured sky directions fit the noise
+        (hex-3, noise power 1e-4 of the signal: sky several times wrong even
+        with a smooth beam); with this prior they stay at the reference.
+
+        Parameters
+        ----------
+        sky_ref : array, full or active sky coefficients
+        frac_error : float or array broadcastable to sky_ref
+            Fractional rms error of the reference.
+        floor : float
+            Minimum |sky_ref| as a fraction of its maximum.
+        """
+        ref = np.abs(np.asarray(self._ensure_sky_is_active(np.asarray(sky_ref)), dtype=DTYPE_R_NPY))
+        sd = np.asarray(frac_error, dtype=DTYPE_R_NPY) * np.maximum(ref, floor * ref.max())
+        if np.any(sd <= 0):
+            raise ValueError("frac_error must be positive")
+        return 1.0 / sd ** 2
 
     def fit_joint_sky_beam_gn(
         self,
@@ -4113,6 +4173,11 @@ class Calibrator:
         precond_damping: float = 1e-4,
         gains: str = 'joint',
         rtol: float = 0.0,
+        beam_prior_weight=0.0,
+        beam_prior_ref=None,
+        beam_smooth_weight: float = 0.0,
+        sky_prior_weight=0.0,
+        sky_prior_ref=None,
         verbose: bool = False,
     ):
         """Joint sky+beam(+gain) Levenberg-Marquardt with CG inner solves.
@@ -4149,6 +4214,22 @@ class Calibrator:
         ``'closed_form'``
             Gains held inside a step and re-solved with
             :meth:`fit_gains_linear_variable_beam` after each accepted step.
+            The step ignores that the gains will move, and gains solved at a
+            wrong sky absorb its error: with the beam well constrained
+            (hex-3, beam pinned, sky started 30% wrong) the sky goes 8x wrong
+            and the loss stalls at 8e-4 of the data power. Prefer
+            ``'projected'``.
+        ``'projected'``
+            Variable projection (Kaufman): gains re-solved in closed form at
+            every trial point, and the step uses P⊥ J, the sky/beam Jacobian
+            with the span of the four per-(t, ν) gain directions (m, i m,
+            i b_x m, i b_y m) projected out, against the projected residual.
+            Matches ``'joint'`` in the closed-loop tests (sky error 7.6% vs
+            7.5% from a 30% start) without gain parameters in the CG.
+            Not faster: at hex-3, 64 freqs, 24 times (6144 gain parameters)
+            a step costs ~20% less than ``'joint'`` but converges slower
+            (25 steps: loss/power 1.0e-9 in 306 s vs 2.9e-10 in 368 s).
+            Use it as the safe replacement for ``'closed_form'``.
         ``'fixed'``
             Gains held at their input values.
 
@@ -4165,22 +4246,50 @@ class Calibrator:
         max_retries : rejected re-solves allowed per step before stopping.
         precond_damping : floor of D relative to its maximum (as in the
             L-BFGS preconditioner); keeps D invertible on unconstrained pixels.
-        gains : {'joint', 'closed_form', 'fixed'}
+        gains : {'joint', 'closed_form', 'projected', 'fixed'}
         rtol : stop when an accepted step lowers the loss by less than
             ``rtol`` of its current value.
+        beam_prior_weight : float or array broadcastable to the (active)
+            beam coefficients, default 0
+            Adds the Tikhonov term Σ w (beam - beam_prior_ref)² to the loss
+            (in the loss's units: w is an inverse variance per coefficient).
+            The beam has far more pixel coefficients than small data sets
+            constrain; without a prior the beam absorbs sky error along the
+            null space (hex-3, nside-8 sky, nside-32 beam, 12 times: loss
+            1e-8 of the data power with the sky error unchanged from a 30%
+            start and the beam 50-80% wrong).
+        beam_prior_ref : full beam coefficients, optional
+            Prior mean; default the starting beam.
+        beam_smooth_weight : float, default 0
+            Adds the roughness term w_s Σ_(i,j) (Δ_i - Δ_j)², Δ = beam -
+            beam_prior_ref, over ordered pairs of neighbouring active HEALPix
+            beam pixels (each edge counted twice), per spectral mode.
+            Penalises pixel-scale beam structure, the null space through
+            which a free pixel beam absorbs sky error, while leaving smooth
+            beam changes nearly free.
+        sky_prior_weight : float or array broadcastable to the (active) sky
+            coefficients, default 0
+            Adds Σ w (sky - sky_prior_ref)². Most sky directions are barely
+            measured (hex-3, 12 times: 82% of a 30% per-pixel sky error lies
+            where the singular values are < 1e-3 of the largest); there
+            small beam errors are amplified into large sky errors, and the
+            prior holds them at the reference instead.
+        sky_prior_ref : sky coefficients (full or active), optional
+            Prior mean; default the starting sky.
 
         Returns
         -------
         params_full : dict
             Sky and beam in full (un-masked) form; gains as fitted.
         loss : float
-            Final weighted loss. The per-step history (loss, λ, wall time)
+            Final weighted loss, including the beam prior term. The per-step history (loss, λ, wall time)
             is in ``self.last_gn_history``.
         """
         import time as _time
 
-        if gains not in ('joint', 'closed_form', 'fixed'):
-            raise ValueError(f"gains must be 'joint', 'closed_form' or 'fixed', got {gains!r}")
+        if gains not in ('joint', 'closed_form', 'projected', 'fixed'):
+            raise ValueError(
+                f"gains must be 'joint', 'closed_form', 'projected' or 'fixed', got {gains!r}")
         if getattr(self, '_gn_step_fn', None) is None:
             self._gn_step_fn = self._build_gn_step()
         if (getattr(self, '_gn_diag_fn', None) is None
@@ -4196,19 +4305,50 @@ class Calibrator:
         gp = {k: jnp.asarray(params[k], dtype=DTYPE_R_JAX) for k in self._GAIN_PARAM_KEYS}
         weights = self._effective_weights()
         floor = DTYPE_R_JAX(precond_damping)
+        ref_full = beam_full if beam_prior_ref is None else jnp.asarray(beam_prior_ref, dtype=DTYPE_R_JAX)
+        prior_ref = ref_full[self.fwd._beam_indices] if self.beam_mask is not None else ref_full
+        prior_w = jnp.broadcast_to(jnp.asarray(beam_prior_weight, dtype=DTYPE_R_JAX),
+                                   x['beam_coeffs'].shape)
+
+        bidx = (np.asarray(self.fwd._beam_indices) if self.beam_mask is not None
+                else np.arange(beam_full.shape[0]))
+        nside_b = healpy.npix2nside(beam_full.shape[0])
+        nb_full = healpy.get_all_neighbours(nside_b, bidx).T          # (n_active, 8), -1 = none
+        lookup = -np.ones(beam_full.shape[0], dtype=np.int64)
+        lookup[bidx] = np.arange(bidx.size)
+        nb_act = np.where(nb_full >= 0, lookup[np.maximum(nb_full, 0)], -1)
+        nb_ok = jnp.asarray(nb_act >= 0, dtype=DTYPE_R_JAX)
+        nb = jnp.asarray(np.maximum(nb_act, 0), dtype=jnp.int32)
+        smooth_w = DTYPE_R_JAX(beam_smooth_weight)
+        n_nb = jnp.sum(nb_ok, axis=1)[:, None]
+        sky_ref = (x['sky_coeffs'] if sky_prior_ref is None else
+                   jnp.asarray(self._ensure_sky_is_active(sky_prior_ref), dtype=DTYPE_R_JAX))
+        sky_w = jnp.broadcast_to(jnp.asarray(sky_prior_weight, dtype=DTYPE_R_JAX),
+                                 x['sky_coeffs'].shape)
+
+        def prior_of(xx):
+            dlt = xx['beam_coeffs'] - prior_ref
+            rough = jnp.sum(((dlt[:, None, :] - dlt[nb]) * nb_ok[:, :, None]) ** 2)
+            return float(jnp.sum(prior_w * dlt ** 2) + smooth_w * rough
+                         + jnp.sum(sky_w * (xx['sky_coeffs'] - sky_ref) ** 2))
 
         def loss_of(xx, g):
             g = {k: xx.get(k, g[k]) for k in self._GAIN_PARAM_KEYS}
             return float(self._jit_loss_variable_beam(
                 {'sky_coeffs': xx['sky_coeffs'],
                  'beam_coeffs': self._beam_coeffs_full(xx['beam_coeffs']), **g},
-                weights))
+                weights)) + prior_of(xx)
 
-        if gains == 'closed_form':
-            gp, _ = self.fit_gains_linear_variable_beam(x['sky_coeffs'], x['beam_coeffs'])
+        if gains in ('closed_form', 'projected'):
+            gp, loss_cf = self.fit_gains_linear_variable_beam(x['sky_coeffs'], x['beam_coeffs'])
         if gains == 'joint':
             x.update(gp)
         loss = loss_of(x, gp)
+        if gains == 'projected':
+            print_mismatch = abs(float(loss_cf) + prior_of(x) - loss) > 1e-6 * max(loss, 1e-300)
+            if print_mismatch and verbose:
+                print(f"  [gn] closed-form loss {float(loss_cf):.6e} != model loss {loss:.6e}")
+            loss = float(loss_cf) + prior_of(x)
         lam = float(lm_lambda)
         t0 = _time.perf_counter()
         history = [dict(step=0, loss=loss, lam=lam, t=0.0, accepted=True)]
@@ -4219,15 +4359,26 @@ class Calibrator:
             la = x.get('log_amp', gp['log_amp'])
             scales = self._gn_diag_fn(x['sky_coeffs'], self._beam_coeffs_full(x['beam_coeffs']),
                                       la, weights)
-            diag = {'sky_coeffs': 1.0 / scales['sky_coeffs'] ** 2,
-                    'beam_coeffs': 1.0 / scales['beam_coeffs'] ** 2}
+            diag = {'sky_coeffs': 1.0 / scales['sky_coeffs'] ** 2 + sky_w,
+                    'beam_coeffs': 1.0 / scales['beam_coeffs'] ** 2 + prior_w
+                                   + 2.0 * smooth_w * n_nb}
             accepted = False
             for _ in range(max_retries + 1):
                 delta = self._gn_step_fn(x, gp, weights, diag,
                                          DTYPE_R_JAX(lam), DTYPE_R_JAX(cg_tol),
-                                         maxiter=int(cg_maxiter), gain_floor=floor)
+                                         maxiter=int(cg_maxiter), gain_floor=floor,
+                                         prior_w=prior_w, prior_ref=prior_ref,
+                                         smooth_w=smooth_w, nb=nb, nb_ok=nb_ok,
+                                         sky_w=sky_w, sky_ref=sky_ref,
+                                         project=(gains == 'projected'))
                 x_new = jax.tree.map(lambda a, d: a + d, x, delta)
-                loss_new = loss_of(x_new, gp)
+                if gains == 'projected':
+                    # variable-projection objective: gains re-solved at x_new
+                    gp_new, loss_new = self.fit_gains_linear_variable_beam(
+                        x_new['sky_coeffs'], x_new['beam_coeffs'])
+                    loss_new = float(loss_new) + prior_of(x_new)
+                else:
+                    loss_new = loss_of(x_new, gp)
                 if np.isfinite(loss_new) and loss_new < loss:
                     accepted = True
                     lam = max(lam / lm_down, 1e-12)
@@ -4243,6 +4394,9 @@ class Calibrator:
             x, loss = x_new, loss_new
             if gains == 'closed_form':
                 gp, loss = self.fit_gains_linear_variable_beam(x['sky_coeffs'], x['beam_coeffs'])
+                loss = float(loss) + prior_of(x)
+            elif gains == 'projected':
+                gp = gp_new
             history.append(dict(step=outer, loss=loss, lam=lam,
                                 t=_time.perf_counter() - t0, accepted=True))
             if verbose:
@@ -4259,6 +4413,49 @@ class Calibrator:
         params_full = self._params_to_full_space(final, {'sky_coeffs': params_in_sky_full})
         params_full['beam_coeffs'] = beam_full_out
         return params_full, float(loss)
+
+    def fit_joint_sky_beam_gn_continuation(self, params, smooth_schedule, **kwargs):
+        """Run :meth:`fit_joint_sky_beam_gn` with a decreasing beam-smoothness weight.
+
+        A strongly smoothed beam cannot absorb sky error, so the early
+        stages move the sky; later stages relax the beam towards the
+        target weight without dragging the sky back. In closed-loop tests
+        (hex-3, 12 times, sky started 30% wrong) 60 steps at
+        ``beam_smooth_weight = power/beam.size`` left a 47% sky error,
+        while the same 60 steps as 100x, 10x, 1x that weight (20 each)
+        reached 3.8%, in the same wall time. With noise (noise power 1e-4
+        of signal) it gives no gain: the sky error is then set by noise and
+        the sky prior (30% direct vs 36% continuation with the Wiener
+        prior), not by convergence.
+
+        Parameters
+        ----------
+        params : dict, as for :meth:`fit_joint_sky_beam_gn`.
+        smooth_schedule : sequence of (beam_smooth_weight, n_outer) pairs,
+            run in order; the last weight is the one the fit targets.
+        **kwargs : passed to every stage (not ``beam_smooth_weight`` or
+            ``n_outer``).
+
+        Returns
+        -------
+        params_full, loss : from the last stage, so the loss includes the
+            smoothness term at the last weight.
+        ``self.last_gn_history`` holds the concatenated stage histories,
+        each entry with a ``stage`` index.
+        """
+        if not smooth_schedule:
+            raise ValueError("smooth_schedule must be non-empty")
+        for key in ('beam_smooth_weight', 'n_outer'):
+            if key in kwargs:
+                raise TypeError(f"{key} is set by smooth_schedule")
+        history = []
+        out, loss = params, None
+        for stage, (w, n) in enumerate(smooth_schedule):
+            out, loss = self.fit_joint_sky_beam_gn(
+                out, n_outer=int(n), beam_smooth_weight=w, **kwargs)
+            history += [dict(h, stage=stage) for h in self.last_gn_history]
+        self.last_gn_history = history
+        return out, loss
 
     def fit_joint_sky_beam_lbfgs(
         self,
