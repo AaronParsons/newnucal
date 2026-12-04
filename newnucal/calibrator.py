@@ -3951,6 +3951,107 @@ class Calibrator:
             h_r = np.exp(np.polynomial.legendre.legval(d_r / (np.pi / 2), c))
         return np.interp(g['dec_sky'], d_r, h_r), np.interp(g['dec_beam'], d_r, h_r)
 
+    def rotation_templates(self):
+        """Phase-gradient pattern of a small rigid sky rotation, (3, ntime, 2, nfreq).
+
+        Rotating the equatorial sky by a small vector Ω moves each topocentric
+        direction ŝ by (R_t Ω) × ŝ. Near zenith that is a uniform shift
+        ((R_t Ω) × ẑ)_xy, which the per-(t, ν) phase-gradient gains absorb as
+
+            phi[t, :, f] = (2π ν_f / c) ((R_t Ω) × ẑ)_xy.
+
+        Template k is that pattern for Ω = ê_k (radians, equatorial axes, k = 2
+        the pole). The rotation is degenerate with the gains up to wide-field
+        curvature and the beam's gradient: refitting gains absorbs 92-99% of
+        the signal of a 0.25° rotation on hex-2/hex-3 test arrays. The pole
+        template is constant in time, so an RA (clock/LST) offset of the sky
+        is also indistinguishable from a constant east-west delay gradient.
+        """
+        R = np.asarray(self.rot_matrices_native, dtype=np.float64)       # (T, 3, 3)
+        nu = np.asarray(self.freqs, dtype=np.float64)
+        k = 2 * np.pi * nu / C
+        out = np.zeros((3, R.shape[0], 2, nu.size))
+        for a in range(3):
+            w = R[:, :, a]                                               # R_t ê_a
+            wz = np.stack([w[:, 1], -w[:, 0]], axis=1)                   # (w × ẑ)_xy
+            out[a] = wz[:, :, None] * k[None, None, :]
+        return out
+
+    def rotation_gauge(self, phi, reference_phi=None, weights=None):
+        """Fit and remove the sky-rotation component of the phase-gradient gains.
+
+        Parameters
+        ----------
+        phi : array (ntime, 2, nfreq)
+            Phase-gradient gains.
+        reference_phi : array, optional
+            Gains whose rotation component is kept (default zero), e.g. gains
+            from a fit against a sky model with trusted positions.
+        weights : array (ntime, nfreq), optional
+            Weights per (t, ν) for the least-squares fit (default uniform).
+
+        Returns
+        -------
+        omega : ndarray (3,)
+            Rotation (radians, equatorial axes; [2] about the pole) that
+            ``phi - reference_phi`` contains.
+        phi_pinned : ndarray (ntime, 2, nfreq)
+            ``phi`` with that rotation removed.
+
+        This changes the gains only, so on its own it is not a degenerate
+        move: the model visibilities change by the rotation the gains were
+        absorbing. Use it as a diagnostic (``omega`` is how far the absolute
+        sky position has drifted) or to project the rotation out of gain
+        updates. To move along the degeneracy, preserving visibilities to the
+        rotation's small non-degenerate residual, use ``apply_rotation_gauge``.
+        """
+        phi = np.asarray(phi, dtype=np.float64)
+        d = phi if reference_phi is None else phi - np.asarray(reference_phi, dtype=np.float64)
+        T = self.rotation_templates()
+        if T.shape[1:] != phi.shape:
+            raise ValueError(f"phi shape {phi.shape} does not match templates {T.shape[1:]}")
+        w = np.ones((phi.shape[0], phi.shape[2])) if weights is None else np.asarray(weights, float)
+        W = w[:, None, :]
+        G = np.einsum('atxf,btxf->ab', T * W, T)
+        rhs = np.einsum('atxf,txf->a', T * W, d)
+        omega = np.linalg.lstsq(G, rhs, rcond=None)[0]
+        return omega, phi - np.einsum('a,atxf->txf', omega, T)
+
+    def apply_rotation_gauge(self, phi, reference_phi=None, weights=None):
+        """Move the sky-rotation component of the gains into the geometry.
+
+        Fits Ω as ``rotation_gauge`` does, removes it from ``phi`` and rotates
+        the model's sky frame by the same Ω (R_t → R_t Rot(Ω), exact on the
+        sky side: no HEALPix resampling). The two halves cancel in the model
+        visibilities except for the rotation's non-degenerate residual
+        (wide-field curvature and the beam gradient), which is the data's own
+        information about absolute position.
+
+        The cumulative rotation is kept in ``self.sky_rotation`` (rotation
+        vector, radians, equatorial axes): the fitted sky coefficients are in
+        a frame rotated by it relative to the input rotation matrices. The
+        time geometry and jitted functions are rebuilt, and a cached static
+        sky contribution is discarded (call ``cache_static_sky_coeffs``
+        again).
+
+        Returns ``(omega, phi_pinned)``; refit gains and sky as usual after.
+        """
+        from scipy.spatial.transform import Rotation
+        omega, phi_pinned = self.rotation_gauge(phi, reference_phi, weights)
+        Rot = Rotation.from_rotvec(omega).as_matrix()
+        prev = Rotation.from_rotvec(getattr(self, 'sky_rotation', np.zeros(3)))
+        self.sky_rotation = (prev * Rotation.from_rotvec(omega)).as_rotvec()
+        Rj = jnp.array(Rot, dtype=DTYPE_R_JAX)
+        self.rot_matrices_native = self.rot_matrices_native @ Rj
+        # With a Nyquist node grid rot_matrices is a row subset of the native
+        # matrices, so right-multiplying it directly keeps the two consistent.
+        self.rot_matrices = self.rot_matrices @ Rj
+        self.fwd.precompute_time_geometry(self.rot_matrices)
+        self._cached_static_vis = None
+        self._static_sky_cached = False
+        self._recompile_jit()
+        return omega, phi_pinned
+
     # ------------------------------------------------------------------
     # Joint sky+beam Gauss-Newton (Levenberg-Marquardt) with CG inner solves
     # ------------------------------------------------------------------
